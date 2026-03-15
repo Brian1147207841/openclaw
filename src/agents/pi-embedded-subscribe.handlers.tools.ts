@@ -152,10 +152,29 @@ function emitToolResultOutput(params: {
     return;
   }
 
+  const outputText = extractToolResultText(sanitizedResult);
+  // Extract channel-specific data from tool result details (e.g., telegram buttons)
+  const channelData = extractChannelDataFromToolResult(result);
+  const mediaPaths = filterToolResultMediaUrls(toolName, extractToolResultMediaPaths(result));
+
   if (ctx.shouldEmitToolOutput()) {
-    const outputText = extractToolResultText(sanitizedResult);
-    if (outputText) {
-      ctx.emitToolOutput(toolName, meta, outputText);
+    if (!channelData) {
+      if (outputText) {
+        ctx.emitToolOutput(toolName, meta, outputText);
+      }
+      return;
+    }
+    if (isToolError) {
+      return;
+    }
+    try {
+      void ctx.params.onToolResult({
+        text: outputText || undefined,
+        mediaUrls: mediaPaths.length ? mediaPaths : undefined,
+        channelData,
+      });
+    } catch {
+      // ignore delivery failures
     }
     return;
   }
@@ -166,15 +185,44 @@ function emitToolResultOutput(params: {
 
   // emitToolOutput() already handles MEDIA: directives when enabled; this path
   // only sends raw media URLs for non-verbose delivery mode.
-  const mediaPaths = filterToolResultMediaUrls(toolName, extractToolResultMediaPaths(result));
-  if (mediaPaths.length === 0) {
+  if (mediaPaths.length === 0 && !channelData) {
     return;
   }
   try {
-    void ctx.params.onToolResult({ mediaUrls: mediaPaths });
+    void ctx.params.onToolResult({
+      text: channelData ? outputText || undefined : undefined,
+      mediaUrls: mediaPaths.length ? mediaPaths : undefined,
+      channelData,
+    });
   } catch {
     // ignore delivery failures
   }
+}
+
+/**
+ * Extract channel-specific data from tool result details.
+ * Supports tools like ask_user_question that return details.telegram with buttons.
+ */
+function extractChannelDataFromToolResult(result: unknown): Record<string, unknown> | undefined {
+  if (!result || typeof result !== "object") {
+    return undefined;
+  }
+  const record = result as Record<string, unknown>;
+
+  // Check for details.telegram (from ask_user_question and similar tools)
+  const details = record.details;
+  if (!details || typeof details !== "object") {
+    return undefined;
+  }
+  const detailsRecord = details as Record<string, unknown>;
+  const telegram = detailsRecord.telegram;
+
+  if (!telegram || typeof telegram !== "object") {
+    return undefined;
+  }
+
+  // Return channelData with telegram payload
+  return { telegram };
 }
 
 export async function handleToolExecutionStart(

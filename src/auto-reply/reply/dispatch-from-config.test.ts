@@ -543,6 +543,44 @@ describe("dispatchReplyFromConfig", () => {
     expect(dispatcher.sendFinalReply).toHaveBeenCalledTimes(1);
   });
 
+  it("preserves interactive tool payloads with channelData in group sessions", async () => {
+    setNoAbort();
+    const cfg = emptyConfig;
+    const dispatcher = createDispatcher();
+    const ctx = buildTestCtx({
+      Provider: "telegram",
+      ChatType: "group",
+    });
+
+    const replyResolver = async (
+      _ctx: MsgContext,
+      opts?: GetReplyOptions,
+      _cfg?: OpenClawConfig,
+    ) => {
+      await opts?.onToolResult?.({
+        text: "[年龄段] 你女儿多大？",
+        channelData: {
+          telegram: {
+            buttons: [[{ text: "A 0-3岁", callback_data: "auq:test:0" }]],
+          },
+        },
+      });
+      return { text: "hi" } satisfies ReplyPayload;
+    };
+
+    await dispatchReplyFromConfig({ ctx, cfg, dispatcher, replyResolver });
+
+    expect(dispatcher.sendToolResult).toHaveBeenCalledTimes(1);
+    expect(firstToolResultPayload(dispatcher)).toEqual({
+      text: "[年龄段] 你女儿多大？",
+      channelData: {
+        telegram: {
+          buttons: [[{ text: "A 0-3岁", callback_data: "auq:test:0" }]],
+        },
+      },
+    });
+  });
+
   it("sends tool results via dispatcher in DM sessions", async () => {
     setNoAbort();
     const cfg = emptyConfig;
@@ -599,6 +637,45 @@ describe("dispatchReplyFromConfig", () => {
     expect(sent?.mediaUrl).toBe("https://example.com/tts-native.opus");
     expect(sent?.text).toBeUndefined();
     expect(dispatcher.sendFinalReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves interactive tool payloads with channelData in native sessions", async () => {
+    setNoAbort();
+    const cfg = emptyConfig;
+    const dispatcher = createDispatcher();
+    const ctx = buildTestCtx({
+      Provider: "telegram",
+      ChatType: "direct",
+      CommandSource: "native",
+    });
+
+    const replyResolver = async (
+      _ctx: MsgContext,
+      opts?: GetReplyOptions,
+      _cfg?: OpenClawConfig,
+    ) => {
+      await opts?.onToolResult?.({
+        text: "[年龄段] 你女儿多大？",
+        channelData: {
+          telegram: {
+            buttons: [[{ text: "A 0-3岁", callback_data: "auq:test:0" }]],
+          },
+        },
+      });
+      return { text: "hi" } satisfies ReplyPayload;
+    };
+
+    await dispatchReplyFromConfig({ ctx, cfg, dispatcher, replyResolver });
+
+    expect(dispatcher.sendToolResult).toHaveBeenCalledTimes(1);
+    expect(firstToolResultPayload(dispatcher)).toEqual({
+      text: "[年龄段] 你女儿多大？",
+      channelData: {
+        telegram: {
+          buttons: [[{ text: "A 0-3岁", callback_data: "auq:test:0" }]],
+        },
+      },
+    });
   });
 
   it("fast-aborts without calling the reply resolver", async () => {

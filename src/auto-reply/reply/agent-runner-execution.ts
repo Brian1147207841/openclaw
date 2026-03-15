@@ -155,7 +155,13 @@ export async function runAgentTurnWithFallback(params: {
             didLogHeartbeatStrip = true;
             logVerbose("Stripped stray HEARTBEAT_OK token from reply");
           }
-          if (stripped.shouldSkip && (payload.mediaUrls?.length ?? 0) === 0) {
+          if (
+            stripped.shouldSkip &&
+            (payload.mediaUrl ? 1 : 0) +
+              (payload.mediaUrls?.length ?? 0) +
+              (payload.channelData ? 1 : 0) ===
+              0
+          ) {
             return { skip: true };
           }
           text = stripped.text;
@@ -170,8 +176,12 @@ export async function runAgentTurnWithFallback(params: {
           return { skip: true };
         }
         if (!text) {
-          // Allow media-only payloads (e.g. tool result screenshots) through.
-          if ((payload.mediaUrls?.length ?? 0) > 0) {
+          // Allow structured payloads (e.g. media, buttons) through.
+          if (
+            payload.mediaUrl ||
+            (payload.mediaUrls?.length ?? 0) > 0 ||
+            (payload.channelData && Object.keys(payload.channelData).length > 0)
+          ) {
             return { text: undefined, skip: false };
           }
           return { skip: true };
@@ -442,10 +452,12 @@ export async function runAgentTurnWithFallback(params: {
                           if (skip) {
                             return;
                           }
-                          await params.typingSignals.signalTextDelta(text);
+                          if (text) {
+                            await params.typingSignals.signalTextDelta(text);
+                          }
                           await onToolResult({
+                            ...payload,
                             text,
-                            mediaUrls: payload.mediaUrls,
                           });
                         })
                         .catch((err) => {

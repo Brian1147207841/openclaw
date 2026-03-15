@@ -31,6 +31,20 @@ import { resolveAgentRoute } from "../routing/resolve-route.js";
 import { resolveThreadSessionKeys } from "../routing/session-key.js";
 import { withTelegramApiErrorLogging } from "./api-logging.js";
 import {
+  formatAnsweredMessage,
+  formatCompleteMessage,
+  formatExpiredMessage,
+  formatInProgressMessage,
+  formatWaitingForOtherMessage,
+  isAuqCallbackData,
+  loadPendingQuestionState,
+  parseAuqCallbackData,
+  resolveAuqPendingStatePath,
+  savePendingQuestionState,
+  type ParsedAuqCallback,
+  type PendingQuestionState,
+} from "./ask-user-question-callbacks.js";
+import {
   isSenderAllowed,
   normalizeDmAllowFromWithStore,
   type NormalizedAllowFrom,
@@ -102,6 +116,230 @@ function resolveInboundMediaFileId(msg: Message): string | undefined {
     msg.audio?.file_id ??
     msg.voice?.file_id
   );
+}
+
+/**
+ * Build inline keyboard buttons for a question.
+ */
+function buildAuqQuestionKeyboard(params: {
+  questionId: string;
+  questionIndex: number;
+  options: Array<{ label: string; description: string }>;
+}): Array<Array<{ text: string; callback_data: string }>> {
+  const { questionId, questionIndex, options } = params;
+  const rows: Array<Array<{ text: string; callback_data: string }>> = [];
+
+  // One button per row (matches existing extension behavior)
+  for (const option of options) {
+    rows.push([
+      {
+        text: option.label,
+        callback_data: `auq:${questionId}:${questionIndex}:${options.indexOf(option)}`,
+      },
+    ]);
+  }
+
+  // Add "Other" button
+  rows.push([
+    {
+      text: "Other...",
+      callback_data: `auq:${questionId}:${questionIndex}:other`,
+    },
+  ]);
+
+  return rows;
+}
+
+/**
+ * Build previous answers array for display in in-progress message.
+ */
+function buildPreviousAnswers(params: {
+  state: PendingQuestionState;
+  upToIndex: number;
+}): Array<{ header: string; question: string; answer: string }> {
+  const { state, upToIndex } = params;
+  const result: Array<{ header: string; question: string; answer: string }> = [];
+
+  for (let i = 0; i < upToIndex; i++) {
+    const q = state.questions[i];
+    if (!q) continue;
+    const answer = state.answers?.[q.question];
+    if (answer) {
+      result.push({
+        header: q.header,
+        question: q.question,
+        answer,
+      });
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Handle ask_user_question callback queries.
+ * Supports sequential multi-question flow: after answering question N,
+ * automatically advances to question N+1 without agent round-trip.
+ */
+async function handleAuqCallback(params: {
+  auqData: ParsedAuqCallback;
+  editMessage: (
+    text: string,
+    opts?: { parse_mode?: string; reply_markup?: unknown },
+  ) => Promise<unknown>;
+  agentDir: string;
+  chatId: number;
+  messageId: number;
+  isGroup: boolean;
+  isForum: boolean;
+  messageThreadId?: number;
+  logError: (msg: string) => void;
+}): Promise<void> {
+  const {
+    auqData,
+    editMessage,
+    agentDir,
+    chatId,
+    messageId,
+    isGroup,
+    isForum,
+    messageThreadId,
+    logError,
+  } = params;
+
+  // Build path to pending state file
+  const statePath = resolveAuqPendingStatePath({
+    agentDir,
+    chatId,
+    isGroup,
+    isForum,
+    messageThreadId,
+  });
+
+  const state = loadPendingQuestionState(statePath);
+  if (!state) {
+    // Question expired or not found
+    try {
+      await editMessage("⌛ _This question has expired or is no longer available._", {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [] },
+      });
+    } catch {
+      // Ignore edit failures
+    }
+    return;
+  }
+
+  // Verify question ID matches
+  if (state.questionId !== auqData.questionId) {
+    return;
+  }
+
+  // Get the question at the specified index
+  const qIdx = auqData.questionIndex;
+  const question = state.questions[qIdx];
+  if (!question) return;
+
+  if (auqData.type === "option") {
+    // User selected an option
+    const option = question.options[auqData.optionIndex];
+    if (!option) return;
+
+    // Store the answer
+    if (!state.answers) state.answers = {};
+    state.answers[question.question] = option.label;
+
+    // Check if more questions remain
+    const nextQIdx = qIdx + 1;
+    if (nextQIdx < state.questions.length) {
+      // Advance to next question
+      state.currentQuestionIndex = nextQIdx;
+      state.status = "in_progress";
+      state.version = (state.version ?? 0) + 1;
+      savePendingQuestionState(statePath, state);
+
+      const nextQuestion = state.questions[nextQIdx];
+      if (!nextQuestion) return;
+
+      const previousAnswers = buildPreviousAnswers({ state, upToIndex: nextQIdx });
+      const inProgressText = formatInProgressMessage({
+        question: nextQuestion.question,
+        header: nextQuestion.header,
+        options: nextQuestion.options,
+        questionIndex: nextQIdx,
+        totalQuestions: state.questions.length,
+        previousAnswers,
+      });
+
+      const keyboard = buildAuqQuestionKeyboard({
+        questionId: state.questionId,
+        questionIndex: nextQIdx,
+        options: nextQuestion.options,
+      });
+
+      try {
+        await editMessage(inProgressText, {
+          parse_mode: "Markdown",
+          reply_markup: buildInlineKeyboard(keyboard),
+        });
+      } catch (editErr) {
+        const errStr = String(editErr);
+        if (!errStr.includes("message is not modified")) {
+          logError(`Failed to edit ask_user_question message: ${errStr}`);
+        }
+      }
+    } else {
+      // All questions answered - show completion summary
+      state.status = "answered";
+      state.version = (state.version ?? 0) + 1;
+      savePendingQuestionState(statePath, state);
+
+      const allAnswers = buildPreviousAnswers({ state, upToIndex: state.questions.length });
+      const completeText = formatCompleteMessage({
+        totalQuestions: state.questions.length,
+        answers: allAnswers,
+      });
+
+      try {
+        await editMessage(completeText, {
+          parse_mode: "Markdown",
+          reply_markup: { inline_keyboard: [] },
+        });
+      } catch (editErr) {
+        const errStr = String(editErr);
+        if (!errStr.includes("message is not modified")) {
+          logError(`Failed to edit ask_user_question message: ${errStr}`);
+        }
+      }
+    }
+  } else if (auqData.type === "other") {
+    // User wants to provide custom input
+    state.status = "waiting_for_other";
+    state.waitingForOther = question.question;
+    state.waitingForQuestionIndex = qIdx;
+    // Store chat/message ID so we can edit this message when the answer arrives
+    state.chatId = chatId;
+    state.messageId = messageId;
+    state.version = (state.version ?? 0) + 1;
+    savePendingQuestionState(statePath, state);
+
+    const waitingText = formatWaitingForOtherMessage({
+      question: question.question,
+      header: question.header,
+    });
+
+    try {
+      await editMessage(waitingText, {
+        parse_mode: "Markdown",
+        reply_markup: { inline_keyboard: [] },
+      });
+    } catch (editErr) {
+      const errStr = String(editErr);
+      if (!errStr.includes("message is not modified")) {
+        logError(`Failed to edit ask_user_question message: ${errStr}`);
+      }
+    }
+  }
 }
 
 export const registerTelegramHandlers = ({
@@ -1300,6 +1538,38 @@ export const registerTelegramHandlers = ({
         return;
       }
 
+      // Handle ask_user_question callbacks (auq:)
+      if (isAuqCallbackData(data)) {
+        const auqCallback = parseAuqCallbackData(data);
+        if (auqCallback) {
+          const agentId = resolveDefaultAgentId(cfg);
+          const agentDir = resolveAgentDir(cfg, agentId);
+          const statePath = resolveAuqPendingStatePath({
+            agentDir,
+            chatId,
+            isGroup,
+            isForum,
+            messageThreadId,
+          });
+
+          await handleAuqCallback({
+            auqData: auqCallback,
+            editMessage: async (text, opts) => {
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              return await editCallbackMessage(text, opts as any);
+            },
+            agentDir,
+            chatId,
+            messageId: callbackMessage.message_id,
+            isGroup,
+            isForum,
+            messageThreadId,
+            logError: (msg) => runtime.error?.(danger(msg)),
+          });
+          return;
+        }
+      }
+
       const syntheticMessage = buildSyntheticTextMessage({
         base: callbackMessage,
         from: callback.from,
@@ -1447,6 +1717,127 @@ export const registerTelegramHandlers = ({
         });
         if (!dmAuthorized) {
           return;
+        }
+      }
+
+      // Check for pending ask_user_question custom input before normal processing
+      const textContent = event.msg.text ?? event.msg.caption;
+      if (textContent) {
+        const agentId = resolveDefaultAgentId(cfg);
+        const agentDir = resolveAgentDir(cfg, agentId);
+        const statePath = resolveAuqPendingStatePath({
+          agentDir,
+          chatId: event.chatId,
+          isGroup: event.isGroup,
+          isForum: event.isForum,
+          messageThreadId: event.messageThreadId,
+        });
+
+        const auqState = loadPendingQuestionState(statePath);
+        if (auqState?.status === "waiting_for_other" && auqState.waitingForOther) {
+          // User is providing custom input for an ask_user_question
+          // Use the tracked question index (defaults to 0 for legacy state)
+          const qIdx = auqState.waitingForQuestionIndex ?? 0;
+          const question = auqState.questions[qIdx];
+          if (question) {
+            // Store the answer
+            if (!auqState.answers) auqState.answers = {};
+            auqState.answers[question.question] = textContent;
+
+            try {
+              // Check if more questions remain
+              const nextQIdx = qIdx + 1;
+              if (nextQIdx < auqState.questions.length) {
+                // Advance to next question
+                const nextQuestion = auqState.questions[nextQIdx];
+                if (!nextQuestion) return;
+
+                auqState.currentQuestionIndex = nextQIdx;
+                auqState.status = "in_progress";
+                auqState.waitingForOther = undefined;
+                auqState.waitingForQuestionIndex = undefined;
+                auqState.version = (auqState.version ?? 0) + 1;
+                savePendingQuestionState(statePath, auqState);
+
+                const previousAnswers = buildPreviousAnswers({ state: auqState, upToIndex: nextQIdx });
+                const inProgressText = formatInProgressMessage({
+                  question: nextQuestion.question,
+                  header: nextQuestion.header,
+                  options: nextQuestion.options,
+                  questionIndex: nextQIdx,
+                  totalQuestions: auqState.questions.length,
+                  previousAnswers,
+                });
+
+                const keyboard = buildAuqQuestionKeyboard({
+                  questionId: auqState.questionId,
+                  questionIndex: nextQIdx,
+                  options: nextQuestion.options,
+                });
+
+                // Edit the original question message to show next question
+                if (auqState.chatId != null && auqState.messageId != null) {
+                  await bot.api.editMessageText(
+                    auqState.chatId,
+                    auqState.messageId,
+                    inProgressText,
+                    {
+                      parse_mode: "Markdown",
+                      reply_markup: buildInlineKeyboard(keyboard),
+                    },
+                  );
+                } else {
+                  // Fallback: send new message if we don't have the original message ID
+                  await bot.api.sendMessage(event.chatId, inProgressText, {
+                    parse_mode: "Markdown",
+                    message_thread_id: event.isForum ? event.messageThreadId : undefined,
+                    reply_markup: buildInlineKeyboard(keyboard),
+                  });
+                }
+              } else {
+                // All questions answered - show completion summary
+                auqState.status = "answered";
+                auqState.waitingForOther = undefined;
+                auqState.waitingForQuestionIndex = undefined;
+                auqState.version = (auqState.version ?? 0) + 1;
+                savePendingQuestionState(statePath, auqState);
+
+                const allAnswers = buildPreviousAnswers({
+                  state: auqState,
+                  upToIndex: auqState.questions.length,
+                });
+                const completeText = formatCompleteMessage({
+                  totalQuestions: auqState.questions.length,
+                  answers: allAnswers,
+                });
+
+                // Edit the original question message to show completion
+                if (auqState.chatId != null && auqState.messageId != null) {
+                  await bot.api.editMessageText(
+                    auqState.chatId,
+                    auqState.messageId,
+                    completeText,
+                    {
+                      parse_mode: "Markdown",
+                      reply_markup: { inline_keyboard: [] },
+                    },
+                  );
+                } else {
+                  // Fallback: send new message if we don't have the original message ID
+                  await bot.api.sendMessage(event.chatId, completeText, {
+                    parse_mode: "Markdown",
+                    message_thread_id: event.isForum ? event.messageThreadId : undefined,
+                    reply_markup: { inline_keyboard: [] },
+                  });
+                }
+              }
+              return; // Skip normal message processing
+            } catch (sendErr) {
+              runtime.error?.(
+                danger(`Failed to edit ask_user_question message: ${String(sendErr)}`),
+              );
+            }
+          }
         }
       }
 

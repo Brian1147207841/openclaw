@@ -93,6 +93,26 @@ async function emitUntrustedToolMediaResult(
   });
 }
 
+async function emitTelegramButtonsToolResult(
+  ctx: EmbeddedPiSubscribeContext,
+  opts?: { isError?: boolean },
+) {
+  await handleToolExecutionEnd(ctx, {
+    type: "tool_execution_end",
+    toolName: "ask_user_question",
+    toolCallId: "tc-1",
+    isError: opts?.isError ?? false,
+    result: {
+      content: [{ type: "text", text: "[年龄段] 你女儿多大？" }],
+      details: {
+        telegram: {
+          buttons: [[{ text: "A 0-3岁", callback_data: "auq:test:0" }]],
+        },
+      },
+    },
+  });
+}
+
 describe("handleToolExecutionEnd media emission", () => {
   it("does not warn for read tool when path is provided via file_path alias", async () => {
     const ctx = createMockContext();
@@ -115,6 +135,23 @@ describe("handleToolExecutionEnd media emission", () => {
 
     expect(onToolResult).toHaveBeenCalledWith({
       mediaUrls: ["/tmp/screenshot.png"],
+    });
+  });
+
+  it("emits text together with channelData when tool result contains Telegram buttons", async () => {
+    const onToolResult = vi.fn();
+    const ctx = createMockContext({ shouldEmitToolOutput: false, onToolResult });
+
+    await emitTelegramButtonsToolResult(ctx);
+
+    expect(onToolResult).toHaveBeenCalledWith({
+      text: "[年龄段] 你女儿多大？",
+      mediaUrls: undefined,
+      channelData: {
+        telegram: {
+          buttons: [[{ text: "A 0-3岁", callback_data: "auq:test:0" }]],
+        },
+      },
     });
   });
 
@@ -157,6 +194,24 @@ describe("handleToolExecutionEnd media emission", () => {
         !("text" in (call[0] as Record<string, unknown>)),
     );
     expect(directMediaCalls).toHaveLength(0);
+  });
+
+  it("prefers interactive payload delivery over raw tool output when Telegram buttons are present", async () => {
+    const onToolResult = vi.fn();
+    const ctx = createMockContext({ shouldEmitToolOutput: true, onToolResult });
+
+    await emitTelegramButtonsToolResult(ctx);
+
+    expect(ctx.emitToolOutput).not.toHaveBeenCalled();
+    expect(onToolResult).toHaveBeenCalledWith({
+      text: "[年龄段] 你女儿多大？",
+      mediaUrls: undefined,
+      channelData: {
+        telegram: {
+          buttons: [[{ text: "A 0-3岁", callback_data: "auq:test:0" }]],
+        },
+      },
+    });
   });
 
   it("does NOT emit media for error results", async () => {

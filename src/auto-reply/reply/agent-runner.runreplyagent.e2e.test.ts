@@ -21,7 +21,12 @@ type AgentRunParams = {
   onAssistantMessageStart?: () => Promise<void> | void;
   onReasoningStream?: (payload: { text?: string }) => Promise<void> | void;
   onBlockReply?: (payload: { text?: string; mediaUrls?: string[] }) => Promise<void> | void;
-  onToolResult?: (payload: { text?: string; mediaUrls?: string[] }) => Promise<void> | void;
+  onToolResult?: (payload: {
+    text?: string;
+    mediaUrl?: string;
+    mediaUrls?: string[];
+    channelData?: Record<string, unknown>;
+  }) => Promise<void> | void;
   onAgentEvent?: (evt: { stream: string; data: Record<string, unknown> }) => void;
 };
 
@@ -592,6 +597,67 @@ describe("runReplyAgent typing (heartbeat)", () => {
         expect(onToolResult).not.toHaveBeenCalled();
       }
     }
+  });
+
+  it("forwards structured tool payloads with channelData", async () => {
+    const onToolResult = vi.fn();
+    state.runEmbeddedPiAgentMock.mockImplementationOnce(async (params: AgentRunParams) => {
+      await params.onToolResult?.({
+        text: "[按钮测试] 请选择",
+        channelData: {
+          telegram: {
+            buttons: [[{ text: "A", callback_data: "auq:test:0" }]],
+          },
+        },
+      });
+      return { payloads: [{ text: "final" }], meta: {} };
+    });
+
+    const { run, typing } = createMinimalRun({
+      typingMode: "message",
+      opts: { onToolResult },
+    });
+    await run();
+
+    expect(typing.startTypingOnText).toHaveBeenCalledWith("[按钮测试] 请选择");
+    expect(onToolResult).toHaveBeenCalledWith({
+      text: "[按钮测试] 请选择",
+      channelData: {
+        telegram: {
+          buttons: [[{ text: "A", callback_data: "auq:test:0" }]],
+        },
+      },
+    });
+  });
+
+  it("does not drop channelData-only tool payloads", async () => {
+    const onToolResult = vi.fn();
+    state.runEmbeddedPiAgentMock.mockImplementationOnce(async (params: AgentRunParams) => {
+      await params.onToolResult?.({
+        channelData: {
+          telegram: {
+            buttons: [[{ text: "A", callback_data: "auq:test:0" }]],
+          },
+        },
+      });
+      return { payloads: [{ text: "final" }], meta: {} };
+    });
+
+    const { run, typing } = createMinimalRun({
+      typingMode: "message",
+      opts: { onToolResult },
+    });
+    await run();
+
+    expect(typing.startTypingOnText).not.toHaveBeenCalled();
+    expect(onToolResult).toHaveBeenCalledWith({
+      text: undefined,
+      channelData: {
+        telegram: {
+          buttons: [[{ text: "A", callback_data: "auq:test:0" }]],
+        },
+      },
+    });
   });
 
   it("retries transient HTTP failures once with timer-driven backoff", async () => {

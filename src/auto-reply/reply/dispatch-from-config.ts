@@ -363,8 +363,15 @@ export async function dispatchReplyFromConfig(params: {
       if (shouldSendToolSummaries) {
         return payload;
       }
-      // Group/native flows intentionally suppress tool summary text, but media-only
-      // tool results (for example TTS audio) must still be delivered.
+      const hasChannelData = Boolean(
+        payload.channelData && Object.keys(payload.channelData).length,
+      );
+      // Group/native flows intentionally suppress tool summary text, but interactive
+      // channel payloads (for example Telegram inline buttons) and media-only tool
+      // results must still be delivered.
+      if (hasChannelData) {
+        return payload;
+      }
       const hasMedia = Boolean(payload.mediaUrl) || (payload.mediaUrls?.length ?? 0) > 0;
       if (!hasMedia) {
         return null;
